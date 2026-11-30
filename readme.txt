@@ -126,6 +126,9 @@ Yes, all endpoints require API key authentication via the `X-API-Key` header. Ad
 = Can I use this with React or other frameworks? =
 While the included components are built for Vue.js, you can easily adapt them for React, Svelte, or any other JavaScript framework by following the same API patterns.
 
+= How are large file uploads handled? =
+The companion Vue package sends files in chunks through `POST /wp-json/gf-headless/v1/forms/{form_id}/uploads`, so no single request has to fit within PHP's `post_max_size` or a proxy's body limit. Chunks are 5 MB by default, reduced automatically to fit `post_max_size`; use the `gf_headless_chunk_size` filter to lower it further if your web server or proxy has a smaller body limit (for example nginx's `client_max_body_size`). A field's own **Maximum File Size** setting is enforced; fields without one are capped at 1 GB, which you can change with the `gf_headless_chunked_max_file_size` filter. Unfinished uploads are deleted after 24 hours.
+
 = How do I handle reCAPTCHA? =
 Navigate to **Settings > GF Headless API**, enter your reCAPTCHA v3 site and secret keys from the Google reCAPTCHA Admin console, and enable verification. The companion Vue package fetches the configuration automatically and handles token generation — no frontend configuration required.
 

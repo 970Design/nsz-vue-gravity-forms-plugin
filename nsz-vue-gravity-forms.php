@@ -17,6 +17,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 require_once plugin_dir_path( __FILE__ ) . 'includes/class-base.php';
 require_once plugin_dir_path( __FILE__ ) . 'includes/class-admin.php';
+require_once plugin_dir_path( __FILE__ ) . 'includes/class-chunked-uploads.php';
 require_once plugin_dir_path( __FILE__ ) . 'includes/class-api.php';
 
 /**
@@ -52,6 +53,10 @@ function gf_headless_activate() {
 }
 
 register_activation_hook( __FILE__, 'gf_headless_activate' );
+
+// Stop the hourly cleanup of abandoned chunked uploads. It is rescheduled on
+// init, so it comes back if the plugin is reactivated.
+register_deactivation_hook( __FILE__, [ 'GF_Headless_Chunked_Uploads', 'unschedule_cleanup' ] );
 
 add_action( 'plugins_loaded', function () {
 	new GF_Headless_Api();
