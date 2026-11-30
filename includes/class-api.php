@@ -15,7 +15,12 @@ class GF_Headless_Api extends GF_Headless_Base {
 	 */
 	private const SIGNATURE_MAX_LENGTH = 2 * 1024 * 1024;
 
+	/** @var GF_Headless_Chunked_Uploads */
+	private $chunked_uploads;
+
 	public function __construct() {
+		$this->chunked_uploads = new GF_Headless_Chunked_Uploads();
+
 		add_action( 'rest_api_init', [ $this, 'register_routes' ] );
 		add_action( 'rest_api_init', [ $this, 'register_rest_cors' ] );
 
@@ -59,6 +64,59 @@ class GF_Headless_Api extends GF_Headless_Base {
 						'required'          => true,
 						'type'              => 'integer',
 						'sanitize_callback' => 'absint',
+					],
+				],
+			]
+		);
+
+		// Start a chunked file upload (requires API key)
+		register_rest_route(
+			$this->api_namespace,
+			'/forms/(?P<form_id>\d+)/uploads',
+			[
+				'methods'             => 'POST',
+				'callback'            => [ $this->chunked_uploads, 'init_upload' ],
+				'permission_callback' => [ $this, 'check_api_permission' ],
+				'args'                => [
+					'form_id'   => [
+						'required'          => true,
+						'type'              => 'integer',
+						'sanitize_callback' => 'absint',
+					],
+					'field_id'  => [
+						'required' => true,
+						'type'     => 'integer',
+					],
+					'file_name' => [
+						'required' => true,
+						'type'     => 'string',
+					],
+					'file_size' => [
+						'required' => true,
+						'type'     => 'integer',
+					],
+				],
+			]
+		);
+
+		// Receive one chunk of a chunked file upload (requires API key)
+		register_rest_route(
+			$this->api_namespace,
+			'/forms/(?P<form_id>\d+)/uploads/(?P<upload_id>[a-f0-9-]{36})',
+			[
+				'methods'             => 'POST',
+				'callback'            => [ $this->chunked_uploads, 'receive_chunk' ],
+				'permission_callback' => [ $this, 'check_api_permission' ],
+				'args'                => [
+					'form_id' => [
+						'required'          => true,
+						'type'              => 'integer',
+						'sanitize_callback' => 'absint',
+					],
+					'offset'  => [
+						'required' => true,
+						'type'     => 'integer',
+						'minimum'  => 0,
 					],
 				],
 			]
@@ -338,6 +396,7 @@ class GF_Headless_Api extends GF_Headless_Base {
 			// Build entry data array from request params
 			$entry_data     = [];
 			$files          = [];
+			$chunked_files  = []; // field_id => completed chunked uploads (see GF_Headless_Chunked_Uploads)
 			$file_fields    = [];
 			$signatures     = [];
 			$signature_errs = [];
@@ -450,6 +509,35 @@ class GF_Headless_Api extends GF_Headless_Base {
 							// Single file upload
 							if ( isset( $uploaded_files[ $field_key ] ) ) {
 								$files[ $field_id ] = $uploaded_files[ $field_key ];
+							}
+						}
+
+						// Chunked uploads: the field carries upload IDs (input_X, or
+						// input_X[] for multi-file) instead of file data. Only checked
+						// here; the files are moved after validation passes, so a
+						// rejected submission can be resent with the same IDs.
+						if ( ! isset( $files[ $field_id ] ) && isset( $params[ $field_key ] ) ) {
+							$upload_ids = array_values( array_filter( (array) $params[ $field_key ], 'is_string' ) );
+
+							if ( ! $is_multi ) {
+								$upload_ids = array_slice( $upload_ids, 0, 1 );
+							}
+
+							foreach ( $upload_ids as $upload_id ) {
+								$completed = $this->chunked_uploads->get_completed_upload( $upload_id, $form_id, (int) $field_id );
+
+								if ( is_wp_error( $completed ) ) {
+									return new WP_Error(
+										'validation_failed',
+										'Validation failed',
+										[
+											'status'              => 400,
+											'validation_messages' => [ $field_id => $completed->get_error_message() ],
+										]
+									);
+								}
+
+								$chunked_files[ $field_id ][] = $completed;
 							}
 						}
 					} else if ( $field_type === 'image_choice' ) {
@@ -658,7 +746,8 @@ class GF_Headless_Api extends GF_Headless_Base {
 					}
 					$empty = ! $has_value;
 				} else {
-					$value = $entry_data[ $field_id ] ?? null;
+					// Chunked uploads aren't in $entry_data until after validation.
+					$value = $entry_data[ $field_id ] ?? ( $chunked_files[ $field_id ] ?? null );
 					$empty = is_null( $value ) || $value === '' || $value === [];
 				}
 
@@ -674,6 +763,44 @@ class GF_Headless_Api extends GF_Headless_Base {
 
 			if ( ! empty( $validation_messages ) ) {
 				return new WP_Error( 'validation_failed', 'Validation failed', [ 'status' => 400, 'validation_messages' => $validation_messages ] );
+			}
+
+			// Move completed chunked uploads into the Gravity Forms upload folder.
+			// Done before saving signatures so a failed move leaves no signature files behind.
+			foreach ( $chunked_files as $field_id => $uploads ) {
+				$urls = [];
+
+				foreach ( $uploads as $upload ) {
+					$upload_result = $this->handle_file_upload(
+						[
+							'name'     => $upload['file_name'],
+							'type'     => '',
+							'tmp_name' => $upload['path'],
+							'error'    => 0,
+							'size'     => (int) $upload['file_size'],
+						],
+						$form_id,
+						$field_id,
+						true
+					);
+
+					$this->chunked_uploads->discard( $upload['upload_id'] );
+
+					if ( is_wp_error( $upload_result ) ) {
+						return new WP_Error(
+							'validation_failed',
+							'Validation failed',
+							[
+								'status'              => 400,
+								'validation_messages' => [ $field_id => $upload_result->get_error_message() ],
+							]
+						);
+					}
+
+					$urls[] = $upload_result['url'];
+				}
+
+				$entry[ $field_id ] = $this->format_file_entry_value( $file_fields[ $field_id ] ?? null, $urls );
 			}
 
 			// Save signatures through the Signature Add-On so the stored PNG and
@@ -841,9 +968,11 @@ class GF_Headless_Api extends GF_Headless_Base {
 	 * @param array  $file
 	 * @param int    $form_id
 	 * @param string $field_id
+	 * @param bool   $is_sideload True when $file['tmp_name'] is a local file (an
+	 *                            assembled chunked upload) rather than a PHP upload.
 	 * @return array|WP_Error Array with file info or WP_Error
 	 */
-	private function handle_file_upload( $file, $form_id, $field_id ) {
+	private function handle_file_upload( $file, $form_id, $field_id, $is_sideload = false ) {
 		if ( ! function_exists( 'wp_handle_upload' ) ) {
 			require_once ABSPATH . 'wp-admin/includes/file.php';
 		}
@@ -916,7 +1045,10 @@ class GF_Headless_Api extends GF_Headless_Base {
 			];
 		}, 999 );
 
-		$uploaded_file = wp_handle_upload( $file, $upload_overrides );
+		// Sideload moves a local file but runs the same name/MIME/content checks.
+		$uploaded_file = $is_sideload
+			? wp_handle_sideload( $file, $upload_overrides )
+			: wp_handle_upload( $file, $upload_overrides );
 
 		// Remove the filter
 		remove_all_filters( 'upload_dir', 999 );
@@ -937,6 +1069,26 @@ class GF_Headless_Api extends GF_Headless_Base {
 			'url'  => $uploaded_file['url'],
 			'type' => $uploaded_file['type'],
 		];
+	}
+
+	/**
+	 * Entry value for a file upload field, matching how Gravity Forms stores it:
+	 * a JSON array of URLs for multi-file fields and for fields created in
+	 * GF 2.10+ (storageType "json"), otherwise the single URL.
+	 *
+	 * @param GF_Field|array|null $field
+	 * @param string[]            $urls
+	 * @return string
+	 */
+	private function format_file_entry_value( $field, array $urls ): string {
+		$is_multi     = is_object( $field ) ? ( $field->multipleFiles ?? false ) : ( $field['multipleFiles'] ?? false );
+		$storage_type = is_object( $field ) ? ( $field->storageType ?? '' ) : ( $field['storageType'] ?? '' );
+
+		if ( $is_multi || $storage_type === 'json' ) {
+			return wp_json_encode( array_values( $urls ) );
+		}
+
+		return (string) ( $urls[0] ?? '' );
 	}
 
 	/**
