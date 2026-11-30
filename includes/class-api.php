@@ -10,6 +10,11 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 class GF_Headless_Api extends GF_Headless_Base {
 
+	/**
+	 * Maximum accepted length of a posted signature data URI (~1.5 MB of PNG).
+	 */
+	private const SIGNATURE_MAX_LENGTH = 2 * 1024 * 1024;
+
 	public function __construct() {
 		add_action( 'rest_api_init', [ $this, 'register_routes' ] );
 		add_action( 'rest_api_init', [ $this, 'register_rest_cors' ] );
@@ -334,6 +339,8 @@ class GF_Headless_Api extends GF_Headless_Base {
 			$entry_data     = [];
 			$files          = [];
 			$file_fields    = [];
+			$signatures     = [];
+			$signature_errs = [];
 			$params         = $request->get_params();
 			$uploaded_files = $request->get_file_params();
 
@@ -463,6 +470,24 @@ class GF_Headless_Api extends GF_Headless_Base {
 							$field_key = "input_{$field_id}";
 							if ( isset( $params[ $field_key ] ) && $params[ $field_key ] !== '' ) {
 								$entry_data[ $field_id ] = sanitize_text_field( $params[ $field_key ] );
+							}
+						}
+					} elseif ( $field_type === 'signature' ) {
+						// Signature Add-On field. The frontend posts the same value the
+						// add-on's own JS puts in input_{form}_{field}_data: a PNG data
+						// URI with ";background-color:<color>" appended. The PNG is only
+						// written to disk after validation passes (see below), so
+						// rejected submissions never leave orphaned signature files.
+						$field_key = "input_{$field_id}";
+						$value     = $params[ $field_key ] ?? '';
+
+						if ( is_string( $value ) && $value !== '' ) {
+							if ( ! str_starts_with( $value, 'data:image/png;base64,' ) || strlen( $value ) > self::SIGNATURE_MAX_LENGTH ) {
+								$signature_errs[ $field_id ] = 'Please enter a valid signature.';
+							} else {
+								$signatures[ $field_id ] = $value;
+								// Placeholder so the required-field check sees a value.
+								$entry_data[ $field_id ] = $value;
 							}
 						}
 					} else {
@@ -643,14 +668,33 @@ class GF_Headless_Api extends GF_Headless_Base {
 				}
 			}
 
+			foreach ( $signature_errs as $field_id => $message ) {
+				$validation_messages[ $field_id ] = $message;
+			}
+
 			if ( ! empty( $validation_messages ) ) {
 				return new WP_Error( 'validation_failed', 'Validation failed', [ 'status' => 400, 'validation_messages' => $validation_messages ] );
+			}
+
+			// Save signatures through the Signature Add-On so the stored PNG and
+			// entry value (a filename under the signatures folder) match a native
+			// submission exactly.
+			$saved_signatures = $this->save_signatures( $signatures, $form_id );
+
+			if ( is_wp_error( $saved_signatures ) ) {
+				return $saved_signatures;
+			}
+
+			foreach ( $saved_signatures as $field_id => $filename ) {
+				$entry_data[ $field_id ] = $filename;
+				$entry[ $field_id ]      = $filename;
 			}
 
 			// Add entry to database
 			$entry_id = GFAPI::add_entry( $entry );
 
 			if ( is_wp_error( $entry_id ) ) {
+				$this->delete_signature_files( $saved_signatures );
 				return new WP_Error( 'submission_failed', 'Failed to save entry', [ 'status' => 500 ] );
 			}
 
@@ -725,6 +769,69 @@ class GF_Headless_Api extends GF_Headless_Base {
 				'Form submission failed: ' . $e->getMessage(),
 				[ 'status' => 500 ]
 			);
+		}
+	}
+
+	/**
+	 * Save posted signature data URIs as PNG files via the Signature Add-On.
+	 *
+	 * GFSignature::save_signature() reads the data from $_POST, so each value is
+	 * placed under the same key the add-on's own frontend uses
+	 * (input_{form_id}_{field_id}_data) for the duration of the call.
+	 *
+	 * @param array<int|string, string> $signatures Data URIs keyed by field ID.
+	 * @param int                       $form_id    The form ID.
+	 * @return array<int|string, string>|WP_Error Saved filenames keyed by field ID.
+	 */
+	private function save_signatures( array $signatures, int $form_id ): array|WP_Error {
+		if ( empty( $signatures ) ) {
+			return [];
+		}
+
+		if ( ! function_exists( 'gf_signature' ) ) {
+			return new WP_Error( 'signature_addon_missing', 'The Gravity Forms Signature Add-On is not active.', [ 'status' => 500 ] );
+		}
+
+		$saved = [];
+
+		foreach ( $signatures as $field_id => $data ) {
+			$post_key           = "input_{$form_id}_{$field_id}_data";
+			$_POST[ $post_key ] = $data;
+			$filename           = gf_signature()->save_signature( $post_key );
+			unset( $_POST[ $post_key ] );
+
+			if ( empty( $filename ) ) {
+				$this->delete_signature_files( $saved );
+
+				return new WP_Error(
+					'validation_failed',
+					'Validation failed',
+					[
+						'status'              => 400,
+						'validation_messages' => [ $field_id => 'Please enter a valid signature.' ],
+					]
+				);
+			}
+
+			$saved[ $field_id ] = $filename;
+		}
+
+		return $saved;
+	}
+
+	/**
+	 * Delete signature files saved during a submission that did not complete.
+	 *
+	 * @param array<int|string, string> $filenames Signature filenames keyed by field ID.
+	 * @return void
+	 */
+	private function delete_signature_files( array $filenames ): void {
+		if ( empty( $filenames ) || ! function_exists( 'gf_signature' ) ) {
+			return;
+		}
+
+		foreach ( $filenames as $filename ) {
+			gf_signature()->delete_signature_file( $filename );
 		}
 	}
 
